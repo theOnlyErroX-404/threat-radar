@@ -31,14 +31,12 @@ RAW = "https://raw.githubusercontent.com/"
 CVE_LIST = RAW + "CVEProject/cvelistV5/main/cves/"
 KEV = RAW + "cisagov/kev-data/main/known_exploited_vulnerabilities.json"
 CYBERWATCH = RAW + "Casualtek/Cyberwatch/main/"
-DELTATI = RAW + "theOnlyErroX-404/threat-radar/data/deltati.json"
 EXPLOIT_DB = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
 FETCH_WORKERS = 24    # small files, one kept-open connection per worker
 HISTORY = 300         # commits listed at first per repository, more are fetched when needed
 OVERLAP = dt.timedelta(hours=2)
 MAX_WINDOW = dt.timedelta(days=8)
 QUIET_DAYS = 45       # a repository silent for longer is reported as OLD
-DELTATI_MAX_AGE = dt.timedelta(hours=30)  # the list is rebuilt twice a day
 MAX_PACKAGES = 600    # malicious packages opened per run
 
 UNTESTED = "PoC repo on GitHub (untested, can be fake)"
@@ -282,21 +280,9 @@ def read_cve(cve_id):
     return parse_cve(fetch_json(cve_url(cve_id)))
 
 
-def deltati_list():
-    """(CVE id to its published date and the date DeltaTI added it, date of the list or None).
-
-    deltati_list.py makes the list. It holds the CVEs published in the 8 days before its date.
-    """
-    page = fetch_json(DELTATI)
-    dates = {row["id"]: (when(row["published"]), when(row["added"]))
-             for row in page["cves"] if CVE_ID.fullmatch(row["id"])}
-    return dates, when(page["updated"]) if page["updated"] else None
-
-
 def cve_line(c):
     return (f"- {c['id']} | {c['score']} | {c['product']} | {c['title']} | {', '.join(c['why'])} | CNA {c['cna']}"
-            f" | {c['published']} | {(c['links'] or [''])[0]}"
-            + (f" | in DeltaTI since {c['deltati']:%Y-%m-%dT%H:%MZ}" if c.get("deltati") else ""))
+            f" | {c['published']} | {(c['links'] or [''])[0]}")
 
 
 # ---------- sources ----------
@@ -330,16 +316,6 @@ class Radar:
         catalog = fetch_json(KEV)
         self.health.append(f"OK   CISA KEV: released {catalog['dateReleased'][:16]}")
         return [v for v in catalog["vulnerabilities"] if self.in_days(v["dateAdded"])]
-
-    def deltati(self):
-        """DeltaTI takes its CVEs from public databases, so its list is never a second origin for a CVE."""
-        dates, updated = deltati_list()
-        if updated is None:
-            self.health.append("WARN DeltaTI list: not filled yet")
-        else:
-            state = "OK  " if self.until - updated < DELTATI_MAX_AGE else "OLD "
-            self.health.append(f"{state} DeltaTI list: {len(dates)} CVEs, updated {updated.isoformat()[:16]}")
-        return [(cve_id, published, added) for cve_id, (published, added) in dates.items()]
 
     def exploit_db(self):
         table = csv.DictReader(io.StringIO(fetch(EXPLOIT_DB).decode("utf-8", "replace")))
@@ -392,8 +368,7 @@ class Radar:
     def read_all(self):
         """Every source in parallel. One that fails is reported and leaves its section empty."""
         jobs = {"malicious": self.malicious_packages, "ghsa": self.github_advisories, "cves": self.cves,
-                "kev": self.kev, "exploit_db": self.exploit_db, "incidents": self.incidents,
-                "deltati": self.deltati}
+                "kev": self.kev, "exploit_db": self.exploit_db, "incidents": self.incidents}
         for repo, prefix, pattern, _ in SIGNALS + READING:
             jobs[repo] = lambda args=(repo, prefix, pattern): self.repository(*args)
         found = {}
@@ -431,12 +406,11 @@ def exploit_signals(found):
     return signals
 
 
-def report(found, top, since, until):
+def report(found, top):
     signals = exploit_signals(found)
     cves = found["cves"]
-    known, deltati = {c["id"] for c in cves}, {i: added for i, _, added in found["deltati"]}
+    known = {c["id"] for c in cves}
     for c in cves:
-        c["deltati"] = deltati.get(c["id"])
         if c["id"] in signals:
             c["points"] += 4
             c["why"] += signals[c["id"]]
@@ -471,9 +445,6 @@ def report(found, top, since, until):
         f"- EDB {e['id']} {clean(e['description'], 100)} {e['codes']}" for e in found["exploit_db"]], 25)
     section("GitHub advisories not in the CVE list above", [
         "- " + " | ".join(a) for a in found["ghsa"] if not known.intersection(a[2].split(","))], 25)
-    section("New CVEs that DeltaTI has and the list above lacks", [
-        f"- {i} | published {published:%Y-%m-%dT%H:%MZ} | in DeltaTI since {added:%Y-%m-%dT%H:%MZ}"
-        for i, published, added in found["deltati"] if since <= published <= until and i not in known], 15)
     counts, hijacked = found["malicious"]
     section(f"Malicious packages {counts}; only some versions bad, so maybe a hijacked real package",
             ["- " + h for h in hijacked], 25)
@@ -487,7 +458,7 @@ def report(found, top, since, until):
 
     path = os.path.join(os.environ.get("RADAR_OUT", tempfile.gettempdir()), "radar_all_cves.jsonl")
     with open(path, "w") as f:
-        f.writelines(json.dumps(c, default=str) + "\n" for c in cves)
+        f.writelines(json.dumps(c) + "\n" for c in cves)
     print(f"\nEvery CVE read is in {path}; grep it for a product the ranking put low.")
 
 
@@ -499,16 +470,6 @@ def print_health(health, seconds):
 
 # ---------- history of one victim or CVE ----------
 
-def deltati_state(cve_id):
-    try:
-        dates, updated = deltati_list()
-    except Exception as e:
-        return f"list unread ({type(e).__name__})"
-    if cve_id in dates:
-        return f"added {dates[cve_id][1]:%Y-%m-%dT%H:%MZ}"
-    return f"not in the list of {updated:%Y-%m-%dT%H:%MZ}, which covers 8 days" if updated else "list not filled yet"
-
-
 def check_cve(cve_id):
     c = read_cve(cve_id)
     if not c:
@@ -518,8 +479,7 @@ def check_cve(cve_id):
     print(f"\n## {cve_id} {c['score']} {c['product']} published {c['published']}\n{c['text']}\n"
           f"Exploitation: KEV {in_kev}, SSVC {c['ssvc'] or 'not set'}\n"
           f"Origin 1: CNA {c['cna']} (record and its own pages count once)\n"
-          f"Possible other origins, open them: {', '.join(c['others']) or 'none'}\n"
-          f"DeltaTI: {deltati_state(cve_id)} (not an origin, it reads public CVE databases)")
+          f"Possible other origins, open them: {', '.join(c['others']) or 'none'}")
     print("\n".join(c["links"][:12]))
 
 
@@ -581,7 +541,7 @@ def main():
         radar = Radar(since, until, tmp)
         radar.health += warnings
         found = radar.read_all()
-    report(found, args.top, since, until)
+    report(found, args.top)
     print_health(radar.health, time.monotonic() - started)
 
 
