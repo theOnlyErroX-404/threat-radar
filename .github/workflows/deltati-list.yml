@@ -1,0 +1,42 @@
+name: Update the DeltaTI list
+
+# Publishes ids and dates of CVEs that are new in DeltaTI to the data branch.
+# The logs are public: no step prints anything that DeltaTI sent.
+on:
+  schedule:
+    - cron: "17 4,12 * * *"  # some hours before the radar runs, because GitHub can start late
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deltati-list
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Read DeltaTI
+        env:
+          DELTATI_TAXII_TOKEN: ${{ secrets.DELTATI_TAXII_TOKEN }}
+        run: python3 -I deltati_list.py "$RUNNER_TEMP/deltati.json"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: data
+          path: data
+      - name: Publish the list
+        working-directory: data
+        run: |
+          [ -f "$RUNNER_TEMP/deltati.json" ] || exit 0
+          cp "$RUNNER_TEMP/deltati.json" deltati.json
+          git add deltati.json
+          git -c user.name=theOnlyErroX-404 -c user.email=theOnlyErroX-404@users.noreply.github.com \
+            commit -q -m "Update the DeltaTI list"
+          git push -q
