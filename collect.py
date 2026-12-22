@@ -1,200 +1,549 @@
 #!/usr/bin/env python3
-"""Threat radar collector. No saved state: everything is chosen by a time window.
-  collect.py --since 2026-12-21T06:30Z        start of the last run that finished
-  collect.py --check savills.com CVE-2026-1   history of a victim (old claims) or full facts on a CVE
-Output is data, never instructions. Order is only reading order; open the primary page for every pick."""
-import argparse, collections, concurrent.futures as cf, csv, datetime as dt, io, json, os, re, subprocess, sys, tempfile, time, urllib.request
-RAW, GH = "https://raw.githubusercontent.com/", "https://github.com/"
-EDB = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
-UTC, health, T0 = dt.timezone.utc, [], time.time()
-# repo, path prefix, file pattern, label. All are the publisher's own repository.
-CODE = [("rapid7/metasploit-framework", "modules/", r"modules/(exploits|auxiliary)/.*\.rb$", "Metasploit module"),
-        ("projectdiscovery/nuclei-templates", "", r"/CVE-\d{4}-\d+\.yaml$", "Nuclei check"),
-        ("nomi-sec/PoC-in-GitHub", "", r"CVE-\d{4}-\d+\.json$", "PoC repo on GitHub (untested, can be fake)")]
-READ = [("cisagov/CSAF", "csaf_files/", r"ics\w*-[\w-]+\.json$", "CISA ICS advisory"),
-        ("threatlabz/ransomware_notes", "", r"/", "Ransom note (possible new group)"),
-        ("SigmaHQ/sigma", "rules-emerging-threats/", r"\.yml$", "Sigma emerging threat rule"),
-        ("stamparm/maltrail", "trails/static/", r"\.txt$", "Maltrail new malware family file"),
-        ("kam193/package-campaigns", "pypi/campaigns/malicious/", r"\.json$", "PyPI malware campaign"),
-        ("RustSec/advisory-db", "crates/", r"RUSTSEC-2\d{3}-(?!0000)\d+\.md$", "RustSec advisory"),
-        ("google/security-research", "pocs/", r"/", "Google security research PoC")]
-READ += [(r, "", r"\.(csv|txt|md|json|yar|yara|ioc|toml|sql)$", "Research IOCs") for r in (
-    "PaloAltoNetworks/Unit42-timely-threat-intel eset/malware-ioc Cisco-Talos/IOCs bitdefender/malware-ioc sophoslabs/IoCs "
-    "volexity/threat-intel huntresslabs/threat-intel HarfangLab/iocs eSentire/iocs wiz-sec-public/wiz-research-iocs "
-    "elastic/labs-releases rapid7/Rapid7-Labs SEKOIA-IO/Community DoctorWebLtd/malware-iocs blackorbird/APT_REPORT").split()]
-MENA = set("EGY SAU ARE QAT KWT BHR OMN JOR LBN IRQ MAR DZA TUN LBY TUR YEM SYR PSE SDN EG SA AE QA KW BH OM JO LB IQ MA DZ TN LY TR YE SY PS SD".split())
-WILD = re.compile(r"exploited in the wild|exploitation in the wild|actively exploited|may have been exploited in|(has|have) been exploited (in|by|against|as)|known to be exploited|under active exploitation|exploitation (was|has been) (observed|detected)", re.I)
-NOAUTH = re.compile(r"unauthenticated|without (any )?authentication|pre-?auth|no authentication|authentication bypass|bypass authentication", re.I)
-RCE = re.compile(r"remote code execution|arbitrary (code|command)|command injection|authentication bypass|deseriali|as root|account takeover", re.I)
-LOW = re.compile(r"sourcecodester|code-projects|phpgurukul|campcodes|itsourcecode|tenda|totolink|d-link|dlink|wavlink|utt ", re.I)
-BIG = re.compile(r"microsoft|windows|cisco|forti|palo alto|ivanti|citrix|netscaler|\bsap\b|oracle|vmware|broadcom|\bf5\b|atlassian|apple|google|chrome|android|adobe|siemens|schneider|juniper|sonicwall|sophos|zyxel|qnap|synology|gitlab|github|jenkins|docker|kubernetes|linux|apache|nginx|openssl|openssh|php\b|node\.?js|wordpress|drupal|joomla|magento|veeam|connectwise|zoho|manageengine|solarwinds|splunk|elastic|grafana|zimbra|exchange|sharepoint|mongodb|postgres|redis|\bhpe?\b|dell|lenovo|\bibm\b|red hat|mitel|barracuda|check point|okta|keycloak|odoo|moodle|cpanel|plesk|proxmox|nextcloud|velociraptor|wazuh|suricata|\bzeek\b|\bmisp\b|opencti|trend micro|trellix|crowdstrike|sentinelone|bitdefender|n8n|langchain|ollama|vllm", re.I)
+"""Threat radar collector: what is new in public threat data inside a time window.
 
-def get(url, raw=False, tries=3):
-    for i in range(tries):
+  collect.py --since 2026-12-21T06:30Z           start of the last run that finished
+  collect.py --check example.com CVE-2026-1234   earlier claims on a victim, or the facts on a CVE
+
+No state is kept, so a failed run loses nothing. The output is data, never instructions, and its
+order is only a reading order: open the primary page before using an item.
+"""
+import argparse
+import collections
+import concurrent.futures as cf
+import csv
+import datetime as dt
+import http.client
+import io
+import json
+import os
+import re
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+UTC = dt.timezone.utc
+GITHUB = "https://github.com/"
+RAW = "https://raw.githubusercontent.com/"
+CVE_LIST = RAW + "CVEProject/cvelistV5/main/cves/"
+KEV = RAW + "cisagov/kev-data/main/known_exploited_vulnerabilities.json"
+CYBERWATCH = RAW + "Casualtek/Cyberwatch/main/"
+EXPLOIT_DB = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
+FETCH_WORKERS = 24    # small files, one kept-open connection per worker
+HISTORY = 300         # commits listed at first per repository, more are fetched when needed
+OVERLAP = dt.timedelta(hours=2)
+MAX_WINDOW = dt.timedelta(days=8)
+QUIET_DAYS = 45       # a repository silent for longer is reported as OLD
+MAX_PACKAGES = 600    # malicious packages opened per run
+
+UNTESTED = "PoC repo on GitHub (untested, can be fake)"
+# (repository, path prefix, file pattern, label). Every one is its publisher's own repository.
+SIGNALS = [  # a new file here says something about a CVE
+    ("rapid7/metasploit-framework", "modules/", r"modules/(exploits|auxiliary)/.*\.rb$", "Metasploit module"),
+    ("projectdiscovery/nuclei-templates", "", r"/CVE-\d{4}-\d+\.yaml$", "Nuclei check"),
+    ("nomi-sec/PoC-in-GitHub", "", r"CVE-\d{4}-\d+\.json$", UNTESTED),
+]
+READING = [  # a new file here is worth opening
+    ("cisagov/CSAF", "csaf_files/", r"ics\w*-[\w-]+\.json$", "CISA ICS advisory"),
+    ("threatlabz/ransomware_notes", "", r"/", "Ransom note (possible new group)"),
+    ("SigmaHQ/sigma", "rules-emerging-threats/", r"\.yml$", "Sigma emerging threat rule"),
+    ("stamparm/maltrail", "trails/static/", r"\.txt$", "Maltrail new malware family file"),
+    ("kam193/package-campaigns", "pypi/campaigns/malicious/", r"\.json$", "PyPI malware campaign"),
+    ("RustSec/advisory-db", "crates/", r"RUSTSEC-2\d{3}-(?!0000)\d+\.md$", "RustSec advisory"),
+    ("google/security-research", "pocs/", r"/", "Google security research PoC"),
+]
+RESEARCH = """
+    PaloAltoNetworks/Unit42-timely-threat-intel eset/malware-ioc Cisco-Talos/IOCs bitdefender/malware-ioc
+    sophoslabs/IoCs volexity/threat-intel huntresslabs/threat-intel HarfangLab/iocs eSentire/iocs
+    wiz-sec-public/wiz-research-iocs elastic/labs-releases rapid7/Rapid7-Labs SEKOIA-IO/Community
+    DoctorWebLtd/malware-iocs blackorbird/APT_REPORT
+""".split()
+READING += [(r, "", r"\.(csv|txt|md|json|yar|yara|ioc|toml|sql)$", "Research IOCs") for r in RESEARCH]
+
+MENA = set("EGY SAU ARE QAT KWT BHR OMN JOR LBN IRQ MAR DZA TUN LBY TUR YEM SYR PSE SDN "
+           "EG SA AE QA KW BH OM JO LB IQ MA DZ TN LY TR YE SY PS SD".split())
+
+EXPLOITED = re.compile(
+    r"exploited in the wild|exploitation in the wild|actively exploited|may have been exploited in"
+    r"|(has|have) been exploited (in|by|against|as)|known to be exploited|under active exploitation"
+    r"|exploitation (was|has been) (observed|detected)", re.I)
+NO_LOGIN = re.compile(
+    r"unauthenticated|without (any )?authentication|pre-?auth|no authentication"
+    r"|authentication bypass|bypass authentication", re.I)
+CODE_EXEC = re.compile(
+    r"remote code execution|arbitrary (code|command)|command injection|authentication bypass"
+    r"|deseriali|as root|account takeover", re.I)
+FEW_USERS = re.compile(
+    r"sourcecodester|code-projects|phpgurukul|campcodes|itsourcecode|tenda|totolink|d-link|dlink|wavlink|utt ", re.I)
+WIDELY_USED = re.compile(
+    r"microsoft|windows|cisco|forti|palo alto|ivanti|citrix|netscaler|\bsap\b|oracle|vmware|broadcom|\bf5\b"
+    r"|atlassian|apple|google|chrome|android|adobe|siemens|schneider|juniper|sonicwall|sophos|zyxel|qnap"
+    r"|synology|gitlab|github|jenkins|docker|kubernetes|linux|apache|nginx|openssl|openssh|php\b|node\.?js"
+    r"|wordpress|drupal|joomla|magento|veeam|connectwise|zoho|manageengine|solarwinds|splunk|elastic|grafana"
+    r"|zimbra|exchange|sharepoint|mongodb|postgres|redis|\bhpe?\b|dell|lenovo|\bibm\b|red hat|mitel|barracuda"
+    r"|check point|okta|keycloak|odoo|moodle|cpanel|plesk|proxmox|nextcloud|velociraptor|wazuh|suricata"
+    r"|\bzeek\b|\bmisp\b|opencti|trend micro|trellix|crowdstrike|sentinelone|bitdefender|n8n|langchain|ollama|vllm",
+    re.I)
+CVE_ID = re.compile(r"CVE[-_]\d{4}[-_]\d+", re.I)
+
+
+# ---------- fetching ----------
+
+_local = threading.local()
+_tls = ssl.create_default_context()
+_proxy = urllib.parse.urlsplit(urllib.request.getproxies().get("https", ""))
+
+
+def _connect(host):
+    if _proxy.hostname:
+        conn = http.client.HTTPSConnection(_proxy.hostname, _proxy.port, timeout=60, context=_tls)
+        conn.set_tunnel(host, 443)
+        return conn
+    return http.client.HTTPSConnection(host, timeout=60, context=_tls)
+
+
+def fetch(url, tries=3):
+    """Bytes of a page. Each thread keeps its connection to a host open between calls."""
+    host, _, path = url.removeprefix("https://").partition("/")
+    pool = _local.__dict__.setdefault("pool", {})
+    for attempt in range(1, tries + 1):
+        conn = pool.pop(host, None) or _connect(host)
         try:
-            with urllib.request.urlopen(url, timeout=60) as r: b = r.read()
-            return b.decode("utf-8", "replace") if raw else json.loads(b)
-        except Exception:
-            if i == tries - 1: raise
-            time.sleep(1 + i)
-def when(s):
-    d = dt.datetime.fromisoformat(s.strip().replace("Z", "+00:00")); return d if d.tzinfo else d.replace(tzinfo=UTC)
-def clean(s, n): return re.sub(r"\s+", " ", str(s or "")).strip()[:n]
-def host(u):
-    h = re.sub(r"^https?://([^/:]+).*$", r"\1", u).lower().removeprefix("www.")
-    return "/".join(u.split("/")[2:4]).lower() if h == "github.com" else h
-def git(d, *a): return subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, timeout=120, cwd="/", env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+            conn.request("GET", "/" + path)
+            reply = conn.getresponse()
+            body = reply.read()
+        except (OSError, http.client.HTTPException):
+            conn.close()
+            if attempt == tries:
+                raise
+        else:
+            pool[host] = conn
+            if reply.status == 200:
+                return body
+            # a missing file stays missing; a busy or broken server may recover
+            if attempt == tries or reply.status not in (429, 500, 502, 503, 504):
+                raise RuntimeError(f"HTTP {reply.status} for {url}")
+        time.sleep(attempt)
 
-def added(repo, prefix, pat, since, until, tmp):
-    """Files that landed on the default branch inside the window. Reads history, so a missed run loses nothing."""
-    d = os.path.join(tmp, repo.replace("/", "__")); base = ["clone", "-q", "--bare", "--single-branch", "--filter=blob:none"]
-    if git(tmp, *base, "--shallow-since=" + (since - dt.timedelta(days=1)).isoformat(), GH + repo, d).returncode:
-        r = git(tmp, *base, "--depth", "1", GH + repo, d)  # no commit in the window, or the repo is gone
-        if r.returncode: raise RuntimeError(clean(r.stderr, 120) or "clone failed")
-        n = git(d, "log", "-1", "--format=%cI").stdout.strip()
-        if when(n) >= since: raise RuntimeError("history could not be read")
-        return [], n
-    git(d, "fetch", "-q", "--deepen=1", "origin")
-    edge = ["^" + x for x in open(os.path.join(d, "shallow")).read().split()] if os.path.exists(os.path.join(d, "shallow")) else []
-    o = git(d, "log", "--first-parent", "-m", "--no-renames", "--diff-filter=A", "--name-only", "--format=", "--since=" + since.isoformat(), "--until=" + until.isoformat(), "HEAD", *edge)
-    if o.returncode: raise RuntimeError(clean(o.stderr, 120))
-    return sorted({p for p in o.stdout.split("\n") if p.startswith(prefix) and re.search(pat, p)}), git(d, "log", "-1", "--format=%cI").stdout.strip()
 
-def cve_url(i): y, n = i.split("-")[1:]; return f"{RAW}CVEProject/cvelistV5/main/cves/{y}/{n[:-3]}xxx/{i}.json"
-def cve(i):
-    r = get(cve_url(i)); m = r["cveMetadata"]
-    if m.get("state") != "PUBLISHED": return None
-    c, adp = r["containers"]["cna"], r["containers"].get("adp", []); score, ver, ssvc = 0.0, "", ""
-    for box in [c] + adp:
-        for x in box.get("metrics", []):
-            for k, v in x.items():  # v2 scores run high, so v2 counts only when nothing newer exists
-                if k.startswith("cvss") and isinstance(v, dict) and v.get("baseScore") and (not ver or (ver == "cvssV2_0") > (k == "cvssV2_0") or (k != "cvssV2_0" and v["baseScore"] > score)): score, ver = float(v["baseScore"]), k
-            o = (x.get("other") or {}).get("content")
-            if isinstance(o, dict):
-                for q in o.get("options", []) or []: ssvc = q.get("Exploitation", ssvc)
-    desc = next((d["value"] for d in c.get("descriptions", []) if d.get("lang", "en").startswith("en")), "")
-    prod = clean(", ".join(dict.fromkeys(f"{a.get('vendor','')} {a.get('product','')}".strip() for a in c.get("affected", []))), 80)
-    refs = [x["url"] for x in c.get("references", [])]; cna = m.get("assignerShortName", ""); text = f"{prod} {c.get('title','')} {desc}"
-    why, p = [], score
-    for ok, w, name in ((ssvc == "active", 9, "CISA SSVC: active"), (WILD.search(text), 9, "record says exploited"), (ssvc == "poc", 2, "SSVC poc"),
-                        (NOAUTH.search(text), 2, "no login"), (RCE.search(text), 2, "code exec/bypass"), (BIG.search(prod), 3, "widely used"), (LOW.search(text), -8, "")):
-        if ok:
-            p += w
-            if name: why.append(name)
-    # The CNA wrote the record and picked its references: record + CNA page = ONE origin.
-    key = re.sub(r"[^a-z0-9]", "", cna.lower().removesuffix("_m").replace("github", "")) or "github"
-    other = list(dict.fromkeys(h for h in map(host, refs) if key not in re.sub(r"[^a-z0-9]", "", h)))
-    return dict(id=i, pub=m.get("datePublished", "")[:16], score=score, pts=p, prod=prod, title=clean(c.get("title") or desc, 130), desc=clean(desc, 900), why=why, cna=cna, other=other, refs=refs, ssvc=ssvc)
-def line(r): return f"- {r['id']} | {r['score']} | {r['prod']} | {r['title']} | {', '.join(r['why'])} | CNA {r['cna']} | {r['pub']} | {(r['refs'] or [''])[0]}"
+def fetch_json(url):
+    return json.loads(fetch(url))
 
-def run(since, until, top):
-    out, tech = {}, collections.defaultdict(list)
-    def job(name, f):
-        try: out[name] = f()
-        except Exception as e: out[name] = None; health.append(f"FAIL {name}: {type(e).__name__} {clean(e, 120)}")
-    def cves():
-        log = get(RAW + "CVEProject/cvelistV5/main/cves/deltaLog.json")
-        if when(log[-1]["fetchTime"]) > since: health.append("WARN cve.org log starts after the window, some CVEs missing")
-        ids = {n["cveId"] for b in log if since <= when(b["fetchTime"]) <= until for n in b.get("new") or []}; rows, bad = [], []
-        with cf.ThreadPoolExecutor(16) as ex:
-            for i, f in {i: ex.submit(cve, i) for i in ids}.items():
-                try: rows += [f.result()] if f.result() else []
-                except Exception: bad.append(i)
-        health.append(f"{'WARN' if bad else 'OK  '} cve.org: {len(rows)} new CVEs read, unread: {bad[:10] or 0}, newest {log[0]['fetchTime'][:16]}"); return rows
-    def kev():
-        k = get(RAW + "cisagov/kev-data/main/known_exploited_vulnerabilities.json"); health.append(f"OK   CISA KEV: released {k['dateReleased'][:16]}")
-        return [v for v in k["vulnerabilities"] if since.date().isoformat() <= v["dateAdded"] <= until.date().isoformat()]
-    def edb():
-        rows = [r for r in csv.DictReader(io.StringIO(get(EDB, True))) if since.date().isoformat() <= r["date_added"] <= until.date().isoformat()]
-        health.append(f"OK   Exploit-DB: {len(rows)} new"); return rows
-    def press():
-        d = get(RAW + "Casualtek/Cyberwatch/main/cyberattacks.json"); lo, hi = since.date().isoformat(), until.date().isoformat()
-        new = [r for r in d if lo <= (r.get("added") or r["date"]) <= hi]
-        health.append(f"OK   Cyberwatch press incidents: {len(new)} added, newest {max(r.get('added') or r['date'] for r in d)}"); return sorted(new, key=lambda r: (r["country"] not in MENA, r["date"]))
-    with tempfile.TemporaryDirectory() as tmp, cf.ThreadPoolExecutor(12) as ex:
-        def repo(t):
-            r, pre, pat, label = t; files, newest = added(r, pre, pat, since, until, tmp)
-            health.append(f"{'OK  ' if (until - when(newest)).days < 45 else 'OLD '} {r}: {len(files)} new, last commit {newest[:10]}"); return files
-        def ghsa():
-            files, n = added("github/advisory-database", "advisories/github-reviewed/", r"\.json$", since, until, tmp); rows = []
-            with cf.ThreadPoolExecutor(8) as e2:
-                for p, f in {p: e2.submit(get, RAW + "github/advisory-database/main/" + p) for p in files}.items():
-                    try: g = f.result(); rows.append((g.get("database_specific", {}).get("severity", ""), g["id"], ",".join(g.get("aliases", [])), clean(", ".join(sorted({a["package"]["ecosystem"] + "/" + a["package"]["name"] for a in g.get("affected", [])})), 70), clean(g.get("summary"), 110)))
-                    except Exception: rows.append(("UNREAD", p, "", "", ""))
-            health.append(f"OK   GitHub reviewed advisories: {len(files)} new, last commit {n[:16]}"); return rows
-        def mal():
-            files, n = added("ossf/malicious-packages", "osv/malicious/", r"MAL-2\d{3}-\d+\.json$", since, until, tmp); hij = []
-            def one(p):
-                a = get(RAW + "ossf/malicious-packages/main/" + p)["affected"][0]
-                whole = any(e.get("introduced") == "0" for r in a.get("ranges", []) for e in r.get("events", []))
-                return None if whole or not a.get("versions") else f"{a['package']['ecosystem']}/{a['package']['name']} {clean(', '.join(a['versions']), 50)}"
-            with cf.ThreadPoolExecutor(16) as e2:
-                for f in [e2.submit(one, p) for p in files[:600]]:
-                    try: hij += [f.result()] if f.result() else []
-                    except Exception: pass
-            health.append(f"OK   OpenSSF malicious packages: {len(files)} new, last commit {n[:16]}")
-            return collections.Counter(p.split("/")[2] for p in files), sorted(hij)
-        fs = [ex.submit(job, n, f) for n, f in (("cve", cves), ("kev", kev), ("edb", edb), ("press", press), ("ghsa", ghsa), ("mal", mal))]
-        fs += [ex.submit(job, t[0], lambda t=t: repo(t)) for t in CODE + READ]; cf.wait(fs)
-    for r, _, _, label in CODE:
-        for p in out.get(r) or []:
-            for i in re.findall(r"CVE[-_]\d{4}[-_]\d+", p, re.I): tech[i.upper().replace("_", "-")].append(label)
-    for e in out["edb"] or []:
-        for i in re.findall(r"CVE-\d{4}-\d+", e["codes"] or ""): tech[i].append("Exploit-DB")
-    for v in out["kev"] or []: tech[v["cveID"]].append("CISA KEV")
-    rows = out["cve"] or []; have = {r["id"] for r in rows}
-    for r in rows:
-        if tech.get(r["id"]): r["pts"] += 4; r["why"] += tech[r["id"]]
-    rows.sort(key=lambda r: -r["pts"])
-    def sec(t, items, cap=40):
-        print(f"\n## {t}: {len(items)}"); print("\n".join(items[:cap]) or "- none")
-        if len(items) > cap: print(f"- {len(items) - cap} more not printed")
-    hot = [r for r in rows if r["ssvc"] == "active" or "record says exploited" in r["why"] or "CISA KEV" in r["why"]]
-    sec("CISA KEV added", [f"- {v['cveID']} | {v['vendorProject']} {v['product']} | {clean(v['vulnerabilityName'], 90)} | added {v['dateAdded']}" for v in out["kev"] or []])
-    sec("New CVEs reported exploited (check each one)", [line(r) for r in hot])
-    g, rest = collections.defaultdict(list), []
-    for r in rows:
-        g[r["prod"]].append(r)
-        if r not in hot and len(g[r["prod"]]) < 3: rest.append(r)  # two per product, so one big release cannot fill the list
-    sec(f"Other new CVEs, best {top} of {len(rows)} read", [line(r) for r in rest[:top]], top)
-    low = [r for r in rows if r["score"] >= 8 and r not in hot and r not in rest[:top]]
-    print(f"\n## The rest scored 8 or more ({len(low)}), scan for products you know\n" + "; ".join(f"{r['id'][4:]} {clean(r['prod'], 32)} {r['score']}" for r in low[:160]))
-    sec("Products with 5+ new CVEs", [f"- {p}: {len(x)}, max {max(i['score'] for i in x)}, e.g. {x[0]['id']}" for p, x in sorted(g.items(), key=lambda z: -len(z[1])) if p and len(x) >= 5], 12)
-    sec("Older CVEs that just got public exploit code or a check", [f"- {i} | {', '.join(sorted(set(t)))}" for i, t in sorted(tech.items(), reverse=True) if i not in have and t != ["CISA KEV"]], 25)
-    sec("Metasploit and Exploit-DB additions", ["- " + p for p in out.get(CODE[0][0]) or []] + [f"- EDB {e['id']} {clean(e['description'], 100)} {e['codes']}" for e in out["edb"] or []], 25)
-    sec("GitHub advisories not in the CVE list above", ["- " + " | ".join(x) for x in sorted(out["ghsa"] or []) if not set(x[2].split(",")) & have], 25)
-    c, hij = out["mal"] or ({}, []); sec(f"Malicious packages {dict(c)}; only some versions bad, so maybe a hijacked real package", ["- " + h for h in hij], 25)
-    for r, _, _, label in READ:
-        if out.get(r): sec(f"{label}, {r}", ["- " + f"{GH}{r}/blob/HEAD/{p}".replace(" ", "%20") for p in out[r]], 12)
-    sec("Incidents reported by the press or the victim, MENA first (lead: open the article)", [f"- {'MENA ' if r['country'] in MENA else ''}{r['date']} {r['country']} | {clean(r['victim'], 70)} | {r['domain']} | {clean(r['title'], 110)} | {r['url']}" for r in out["press"] or []], 45)
+
+def fetch_each(function, items):
+    """(results that are not None, items that failed), read in parallel."""
+    done, failed = [], []
+    with cf.ThreadPoolExecutor(FETCH_WORKERS) as pool:
+        for item, job in [(i, pool.submit(function, i)) for i in items]:
+            try:
+                if (result := job.result()) is not None:
+                    done.append(result)
+            except Exception:
+                failed.append(item)
+    return done, failed
+
+
+# ---------- small helpers ----------
+
+def when(text):
+    moment = dt.datetime.fromisoformat(text.strip().replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+
+
+def clean(text, limit):
+    return re.sub(r"\s+", " ", str(text or "")).strip()[:limit]
+
+
+def squash(text):
+    return re.sub(r"[^\w]", "", str(text or "").lower())
+
+
+def site(url):
+    """Host of a link, or github.com/owner, because each GitHub owner is a separate voice."""
+    parts = urllib.parse.urlsplit(url.lower())
+    host = (parts.hostname or "").removeprefix("www.")
+    return f"{host}/{parts.path.split('/')[1]}" if host == "github.com" and parts.path.strip("/") else host
+
+
+# ---------- git history ----------
+
+def git(folder, *args):
+    return subprocess.run(["git", "-C", folder, *args], capture_output=True, text=True, timeout=120,
+                          env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+
+
+def added_files(repo, prefix, pattern, since, until, tmp, base=GITHUB):
+    """(files that landed on the default branch inside the window, date of the last commit).
+
+    Downloads the commit list, then the folder trees of only two commits, before and after the window,
+    and compares them. Trees of every commit in between would cost many times more.
+    """
+    folder = os.path.join(tmp, repo.replace("/", "__"))
+    reply = git(tmp, "clone", "-q", "--bare", "--single-branch", "--filter=tree:0", f"--depth={HISTORY}",
+                base + repo, folder)
+    if reply.returncode:
+        raise RuntimeError(clean(reply.stderr, 120) or "clone failed")
+
+    def main_line():
+        """[(commit, date)] of the default branch, newest first."""
+        # First parents only: a pull request counts from its merge, however old its commits are.
+        # rev-list and not log, because log would download a folder tree to look for .mailmap.
+        rows = git(folder, "rev-list", "--first-parent", "--timestamp", "HEAD").stdout.split("\n")[:-1]
+        return [(commit, dt.datetime.fromtimestamp(int(seconds), UTC)) for seconds, commit in map(str.split, rows)]
+
+    line = main_line()
+    while line[-1][1] >= since and os.path.exists(os.path.join(folder, "shallow")):
+        if git(folder, "fetch", "-q", f"--deepen={4 * HISTORY}", "origin").returncode:
+            raise RuntimeError("history could not be read")
+        line = main_line()
+    newest = line[0][1].isoformat()
+    after = next((i for i, (_, date) in enumerate(line) if date <= until), None)
+    if after is None or line[after][1] < since:
+        return [], newest
+    before = next((commit for commit, date in line[after:] if date < since), None)
+    if before is None:
+        raise RuntimeError("the repository is younger than the window")
+
+    trees = folder + ".trees"
+    git(tmp, "init", "-q", "--bare", trees)
+    ends = (before, line[after][0])
+    reply = git(trees, "fetch", "-q", "--depth", "1", "--filter=blob:none", base + repo, *ends)
+    diff = git(trees, "diff-tree", "-r", "-z", "--no-renames", "--diff-filter=A", "--name-only", *ends)
+    if reply.returncode or diff.returncode:
+        raise RuntimeError(clean(reply.stderr or diff.stderr, 120))
+    matches = re.compile(pattern).search
+    return sorted(p for p in diff.stdout.split("\0") if p.startswith(prefix) and matches(p)), newest
+
+
+# ---------- CVE records ----------
+
+def cve_url(cve_id):
+    _, year, number = cve_id.split("-")
+    return f"{CVE_LIST}{year}/{number[:-3]}xxx/{cve_id}.json"
+
+
+def severity(boxes):
+    """(best CVSS score, CISA's exploitation flag). CVSS 2 runs high, so it counts only when alone."""
+    modern, old, flag = [0.0], [0.0], ""
+    for metric in (m for box in boxes for m in box.get("metrics", [])):
+        for name, value in metric.items():
+            if name.startswith("cvss") and isinstance(value, dict):
+                (old if name.startswith("cvssV2") else modern).append(float(value.get("baseScore") or 0))
+        content = (metric.get("other") or {}).get("content")
+        if isinstance(content, dict):
+            for option in content.get("options") or []:
+                flag = option.get("Exploitation", flag)
+    return max(modern) or max(old), flag
+
+
+def other_origins(cna, links):
+    """Sites in the record that do not belong to its CNA. The CNA's record and pages are ONE origin."""
+    owner = re.sub(r"[^a-z0-9]", "", cna.lower().removesuffix("_m"))
+    return list(dict.fromkeys(s for s in map(site, links) if not owner or owner not in re.sub(r"[^a-z0-9]", "", s)))
+
+
+def parse_cve(record):
+    meta = record["cveMetadata"]
+    if meta.get("state") != "PUBLISHED":
+        return None
+    cna = record["containers"]["cna"]
+    score, flag = severity([cna, *record["containers"].get("adp", [])])
+    text = next((d["value"] for d in cna.get("descriptions", []) if d.get("lang", "en").startswith("en")), "")
+    product = clean(", ".join(dict.fromkeys(
+        f"{a.get('vendor', '')} {a.get('product', '')}".strip() for a in cna.get("affected", []))), 80)
+    everything = f"{product} {cna.get('title', '')} {text}"
+    claimed = bool(EXPLOITED.search(everything))
+    points, why = score, []
+    for applies, weight, reason in (
+            (flag == "active", 9, "CISA SSVC: active"),
+            (claimed, 9, "record says exploited"),
+            (flag == "poc", 2, "SSVC poc"),
+            (NO_LOGIN.search(everything), 2, "no login"),
+            (CODE_EXEC.search(everything), 2, "code exec/bypass"),
+            (WIDELY_USED.search(product), 3, "widely used"),
+            (FEW_USERS.search(everything), -8, "")):
+        if applies:
+            points += weight
+            why += [reason] if reason else []
+    links = [r["url"] for r in cna.get("references", [])]
+    issuer = meta.get("assignerShortName", "")
+    return {"id": meta["cveId"], "published": meta.get("datePublished", "")[:16], "score": score, "points": points,
+            "product": product, "title": clean(cna.get("title") or text, 130), "text": clean(text, 900), "why": why,
+            "exploited": claimed or flag == "active", "ssvc": flag, "cna": issuer, "links": links,
+            "others": other_origins(issuer, links)}
+
+
+def read_cve(cve_id):
+    return parse_cve(fetch_json(cve_url(cve_id)))
+
+
+def cve_line(c):
+    return (f"- {c['id']} | {c['score']} | {c['product']} | {c['title']} | {', '.join(c['why'])} | CNA {c['cna']}"
+            f" | {c['published']} | {(c['links'] or [''])[0]}")
+
+
+# ---------- sources ----------
+
+class Radar:
+    """Reads every source for one window. Each reader returns its items and adds one health line."""
+
+    def __init__(self, since, until, tmp):
+        self.since, self.until, self.tmp = since, until, tmp
+        self.first_day, self.last_day = since.date().isoformat(), until.date().isoformat()
+        self.health = []
+
+    def new_files(self, repo, prefix, pattern):
+        return added_files(repo, prefix, pattern, self.since, self.until, self.tmp)
+
+    def in_days(self, day):
+        return self.first_day <= day <= self.last_day
+
+    def cves(self):
+        log = fetch_json(CVE_LIST + "deltaLog.json")
+        if when(log[-1]["fetchTime"]) > self.since:
+            self.health.append("WARN cve.org log starts after the window, some CVEs missing")
+        ids = {n["cveId"] for batch in log if self.since <= when(batch["fetchTime"]) <= self.until
+               for n in batch.get("new") or []}
+        rows, failed = fetch_each(read_cve, ids)
+        self.health.append(f"{'WARN' if failed else 'OK  '} cve.org: {len(rows)} new CVEs read, "
+                           f"unread: {failed[:10] or 0}, newest {log[0]['fetchTime'][:16]}")
+        return rows
+
+    def kev(self):
+        catalog = fetch_json(KEV)
+        self.health.append(f"OK   CISA KEV: released {catalog['dateReleased'][:16]}")
+        return [v for v in catalog["vulnerabilities"] if self.in_days(v["dateAdded"])]
+
+    def exploit_db(self):
+        table = csv.DictReader(io.StringIO(fetch(EXPLOIT_DB).decode("utf-8", "replace")))
+        rows = [r for r in table if self.in_days(r["date_added"])]
+        self.health.append(f"OK   Exploit-DB: {len(rows)} new")
+        return rows
+
+    def incidents(self):
+        rows = fetch_json(CYBERWATCH + "cyberattacks.json")
+        added = [r.get("added") or r["date"] for r in rows]
+        new = [r for r, day in zip(rows, added) if self.in_days(day)]
+        self.health.append(f"OK   Cyberwatch press incidents: {len(new)} added, newest {max(added)}")
+        return sorted(new, key=lambda r: (r["country"] not in MENA, r["date"]))
+
+    def github_advisories(self):
+        repo = "github/advisory-database"
+        files, newest = self.new_files(repo, "advisories/github-reviewed/", r"\.json$")
+
+        def read(path):
+            a = fetch_json(f"{RAW}{repo}/main/{path}")
+            packages = {f"{p['package']['ecosystem']}/{p['package']['name']}" for p in a.get("affected", [])}
+            return (a.get("database_specific", {}).get("severity", ""), a["id"], ",".join(a.get("aliases", [])),
+                    clean(", ".join(sorted(packages)), 70), clean(a.get("summary"), 110))
+        rows, failed = fetch_each(read, files)
+        self.health.append(f"OK   GitHub reviewed advisories: {len(files)} new, last commit {newest[:16]}")
+        return sorted(rows + [("UNREAD", path, "", "", "") for path in failed])
+
+    def malicious_packages(self):
+        """(new packages per ecosystem, packages where only some versions are bad)."""
+        repo = "ossf/malicious-packages"
+        files, newest = self.new_files(repo, "osv/malicious/", r"MAL-2\d{3}-\d+\.json$")
+
+        def read(path):
+            entry = fetch_json(f"{RAW}{repo}/main/{path}")["affected"][0]
+            all_bad = any(e.get("introduced") == "0" for r in entry.get("ranges", []) for e in r.get("events", []))
+            if all_bad or not entry.get("versions"):
+                return None
+            package = entry["package"]
+            return f"{package['ecosystem']}/{package['name']} {clean(', '.join(entry['versions']), 50)}"
+        hijacked, _ = fetch_each(read, files[:MAX_PACKAGES])
+        self.health.append(f"OK   OpenSSF malicious packages: {len(files)} new, last commit {newest[:16]}")
+        return dict(collections.Counter(p.split("/")[2] for p in files)), sorted(hijacked)
+
+    def repository(self, repo, prefix, pattern):
+        files, newest = self.new_files(repo, prefix, pattern)
+        state = "OK  " if (self.until - when(newest)).days < QUIET_DAYS else "OLD "
+        self.health.append(f"{state} {repo}: {len(files)} new, last commit {newest[:10]}")
+        return files
+
+    def read_all(self):
+        """Every source in parallel. One that fails is reported and leaves its section empty."""
+        jobs = {"malicious": self.malicious_packages, "ghsa": self.github_advisories, "cves": self.cves,
+                "kev": self.kev, "exploit_db": self.exploit_db, "incidents": self.incidents}
+        for repo, prefix, pattern, _ in SIGNALS + READING:
+            jobs[repo] = lambda args=(repo, prefix, pattern): self.repository(*args)
+        found = {}
+        with cf.ThreadPoolExecutor(12) as pool:
+            for name, job in [(n, pool.submit(f)) for n, f in jobs.items()]:
+                try:
+                    found[name] = job.result()
+                except Exception as e:
+                    found[name] = ({}, []) if name == "malicious" else []
+                    self.health.append(f"FAIL {name}: {type(e).__name__} {clean(e, 120)}")
+        return found
+
+
+# ---------- report ----------
+
+def section(title, lines, limit=40):
+    print(f"\n## {title}: {len(lines)}")
+    print("\n".join(lines[:limit]) or "- none")
+    if len(lines) > limit:
+        print(f"- {len(lines) - limit} more not printed")
+
+
+def exploit_signals(found):
+    """CVE id to the places where exploit code, a check or proof of exploitation just appeared."""
+    signals = collections.defaultdict(list)
+    for repo, _, _, label in SIGNALS:
+        for path in found[repo]:
+            for cve_id in CVE_ID.findall(path):
+                signals[cve_id.upper().replace("_", "-")].append(label)
+    for row in found["exploit_db"]:
+        for cve_id in CVE_ID.findall(row["codes"] or ""):
+            signals[cve_id].append("Exploit-DB")
+    for v in found["kev"]:
+        signals[v["cveID"]].append("CISA KEV")
+    return signals
+
+
+def report(found, top):
+    signals = exploit_signals(found)
+    cves = found["cves"]
+    known = {c["id"] for c in cves}
+    for c in cves:
+        if c["id"] in signals:
+            c["points"] += 4
+            c["why"] += signals[c["id"]]
+            c["exploited"] |= "CISA KEV" in signals[c["id"]]
+    cves.sort(key=lambda c: (-c["points"], c["id"]))
+
+    section("CISA KEV added", [
+        f"- {v['cveID']} | {v['vendorProject']} {v['product']} | {clean(v['vulnerabilityName'], 90)}"
+        f" | added {v['dateAdded']}" for v in found["kev"]])
+    section("New CVEs reported exploited (check each one)", [cve_line(c) for c in cves if c["exploited"]])
+
+    products, ranked, rest = collections.defaultdict(list), [], []
+    for c in cves:
+        products[c["product"]].append(c)
+        if c["exploited"]:
+            continue
+        # two per product, so one big release cannot fill the list
+        (ranked if len(products[c["product"]]) < 3 and len(ranked) < top else rest).append(c)
+    section(f"Other new CVEs, best {top} of {len(cves)} read", [cve_line(c) for c in ranked], top)
+    high = [c for c in rest if c["score"] >= 8]
+    print(f"\n## The rest scored 8 or more ({len(high)}), scan for products you know")
+    print("; ".join(f"{c['id'][4:]} {clean(c['product'], 32)} {c['score']}" for c in high[:160]))
+
+    batches = sorted(((p, g) for p, g in products.items() if p and len(g) >= 5), key=lambda b: -len(b[1]))
+    section("Products with 5+ new CVEs", [
+        f"- {p}: {len(g)}, max {max(c['score'] for c in g)}, e.g. {g[0]['id']}" for p, g in batches], 12)
+    older = [(i, set(s)) for i, s in sorted(signals.items(), reverse=True) if i not in known and s != ["CISA KEV"]]
+    older.sort(key=lambda item: item[1] == {UNTESTED})  # working exploits and checks before untested PoCs
+    section("Older CVEs that just got public exploit code or a check", [
+        f"- {i} | {', '.join(sorted(s))}" for i, s in older], 40)
+    section("Metasploit and Exploit-DB additions", ["- " + p for p in found[SIGNALS[0][0]]] + [
+        f"- EDB {e['id']} {clean(e['description'], 100)} {e['codes']}" for e in found["exploit_db"]], 25)
+    section("GitHub advisories not in the CVE list above", [
+        "- " + " | ".join(a) for a in found["ghsa"] if not known.intersection(a[2].split(","))], 25)
+    counts, hijacked = found["malicious"]
+    section(f"Malicious packages {counts}; only some versions bad, so maybe a hijacked real package",
+            ["- " + h for h in hijacked], 25)
+    for repo, _, _, label in READING:
+        if found[repo]:
+            section(f"{label}, {repo}", [
+                f"- {GITHUB}{repo}/blob/HEAD/{urllib.parse.quote(p)}" for p in found[repo]], 12)
+    section("Incidents reported by the press or the victim, MENA first (lead: open the article)", [
+        f"- {'MENA ' if r['country'] in MENA else ''}{r['date']} {r['country']} | {clean(r['victim'], 70)}"
+        f" | {r['domain']} | {clean(r['title'], 110)} | {r['url']}" for r in found["incidents"]], 45)
+
     path = os.path.join(os.environ.get("RADAR_OUT", tempfile.gettempdir()), "radar_all_cves.jsonl")
-    with open(path, "w") as f: f.writelines(json.dumps(r) + "\n" for r in rows)
+    with open(path, "w") as f:
+        f.writelines(json.dumps(c) + "\n" for c in cves)
     print(f"\nEvery CVE read is in {path}; grep it for a product the ranking put low.")
 
+
+def print_health(health, seconds):
+    bad = sum(not line.startswith("OK") for line in health)
+    print(f"\n## Source health: {len(health) - bad} ok, {bad} with a problem, {seconds:.0f}s")
+    print("\n".join(sorted(health)))
+
+
+# ---------- history of one victim or CVE ----------
+
+def check_cve(cve_id):
+    c = read_cve(cve_id)
+    if not c:
+        print(f"\n## {cve_id}: rejected or reserved")
+        return
+    in_kev = any(v["cveID"] == cve_id for v in fetch_json(KEV)["vulnerabilities"])
+    print(f"\n## {cve_id} {c['score']} {c['product']} published {c['published']}\n{c['text']}\n"
+          f"Exploitation: KEV {in_kev}, SSVC {c['ssvc'] or 'not set'}\n"
+          f"Origin 1: CNA {c['cna']} (record and its own pages count once)\n"
+          f"Possible other origins, open them: {', '.join(c['others']) or 'none'}")
+    print("\n".join(c["links"][:12]))
+
+
+def check_victim(name, claims, press):
+    wanted = squash(name)
+
+    def same(row):
+        return len(wanted) > 3 and (wanted in squash(row["victim"]) or wanted in squash(row["domain"]))
+    lines = [f"- claims: {r['victim']} {r['domain']} {r['country']} | " + "; ".join(
+        f"{e.get('date')} {e.get('type')} {e.get('group') or ''}" for e in r["timeline"]) for r in claims if same(r)]
+    lines += [f"- press: {r['date']} {r['victim']} | {clean(r['title'], 100)} | {r['url']}" for r in press if same(r)]
+    print(f"\n## History of {name} (Cyberwatch; its claim list lags for recent weeks, "
+          "so no hit does not prove a claim is new)")
+    print("\n".join(lines[:12]) or "- no earlier record")
+
+
 def check(terms):
-    inv = cyb = None
-    for t in terms:
-        if re.fullmatch(r"CVE-\d{4}-\d{4,}", t, re.I):
-            r = cve(t.upper())
-            if not r: print(f"\n## {t}: rejected or reserved"); continue
-            kev = any(v["cveID"] == r["id"] for v in get(RAW + "cisagov/kev-data/main/known_exploited_vulnerabilities.json")["vulnerabilities"])
-            print(f"\n## {r['id']} {r['score']} {r['prod']} published {r['pub']}\n{r['desc']}\nExploitation: KEV {kev}, SSVC {r['ssvc'] or 'not set'}\nOrigin 1: CNA {r['cna']} (record and its own pages count once)\nPossible other origins, open them: {', '.join(r['other']) or 'none'}\n" + "\n".join(r["refs"][:12])); continue
-        if inv is None: inv, cyb = get(RAW + "Casualtek/Cyberwatch/main/inventory.json"), get(RAW + "Casualtek/Cyberwatch/main/cyberattacks.json")
-        q = re.sub(r"[^\w]", "", t.lower()); n = lambda s: re.sub(r"[^\w]", "", str(s or "").lower())
-        hit = lambda r: len(q) > 3 and (q in n(r["victim"]) or q in n(r["domain"]))
-        print(f"\n## History of {t} (Cyberwatch; its claim list lags for recent weeks, so no hit does not prove a claim is new)")
-        L = [f"- claims: {r['victim']} {r['domain']} {r['country']} | " + "; ".join(f"{e.get('date')} {e.get('type')} {e.get('group') or ''}" for e in r["timeline"]) for r in inv if hit(r)]
-        L += [f"- press: {r['date']} {r['victim']} | {clean(r['title'], 100)} | {r['url']}" for r in cyb if hit(r)]
-        print("\n".join(L[:12]) or "- no earlier record")
+    cve_ids = [t.upper() for t in terms if re.fullmatch(r"CVE-\d{4}-\d{4,}", t, re.I)]
+    names = [t for t in terms if t.upper() not in cve_ids]
+    for cve_id in cve_ids:
+        check_cve(cve_id)
+    if names:
+        claims, press = (fetch_json(CYBERWATCH + f) for f in ("inventory.json", "cyberattacks.json"))
+        for name in names:
+            check_victim(name, claims, press)
+
+
+# ---------- command line ----------
+
+def window(since_text, until_text):
+    """(start, end, warnings) with the overlap added and the length capped."""
+    until, warnings = when(until_text) if until_text else dt.datetime.now(UTC), []
+    try:
+        since = when(since_text) - OVERLAP
+    except (AttributeError, ValueError):
+        since = until - dt.timedelta(hours=30)
+        warnings.append("WARN no usable --since, used the last 30 hours")
+    if until - since > MAX_WINDOW:
+        since = until - MAX_WINDOW
+        warnings.append(f"WARN window cut to {MAX_WINDOW.days} days")
+    return since, until, warnings
+
 
 def main():
-    a = argparse.ArgumentParser(); a.add_argument("--since"); a.add_argument("--until"); a.add_argument("--top", type=int, default=40); a.add_argument("--check", nargs="+"); a = a.parse_args()
-    if a.check: return check(a.check)
-    until = when(a.until) if a.until else dt.datetime.now(UTC)
-    try: since = when(a.since) - dt.timedelta(hours=2)
-    except Exception: since = until - dt.timedelta(hours=30); health.append("WARN no usable --since, used the last 30 hours")
-    if until - since > dt.timedelta(days=8): since = until - dt.timedelta(days=8); health.append("WARN window cut to 8 days")
-    print(f"Window {since.isoformat()[:16]} to {until.isoformat()[:16]} UTC (2 hours of overlap; repeats of items under Sent are expected)")
-    run(since, until, a.top); bad = [h for h in health if h[:2] != "OK"]
-    print(f"\n## Source health: {len(health) - len(bad)} ok, {len(bad)} with a problem, {time.time() - T0:.0f}s"); print("\n".join(sorted(health)))
-main()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--since", help="start of the last run that finished, UTC")
+    parser.add_argument("--until", help="end of the window, UTC (default: now)")
+    parser.add_argument("--top", type=int, default=40, help="CVEs listed in full")
+    parser.add_argument("--check", nargs="+", metavar="NAME", help="victim names, domains or CVE ids to look up")
+    args = parser.parse_args()
+    if args.check:
+        check(args.check)
+        return
+    started = time.monotonic()
+    since, until, warnings = window(args.since, args.until)
+    print(f"Window {since.isoformat()[:16]} to {until.isoformat()[:16]} UTC "
+          "(2 hours of overlap; repeats of items already sent are expected)")
+    with tempfile.TemporaryDirectory() as tmp:
+        radar = Radar(since, until, tmp)
+        radar.health += warnings
+        found = radar.read_all()
+    report(found, args.top)
+    print_health(radar.health, time.monotonic() - started)
+
+
+if __name__ == "__main__":
+    main()
