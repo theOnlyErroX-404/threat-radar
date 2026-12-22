@@ -9,7 +9,7 @@ python3 -I collect.py --since 2026-12-21T06:30Z
 python3 -I collect.py --check example.com CVE-2026-12345
 ```
 
-`--since` is the start of the last run that finished. The collector goes back 2 more hours, keeps no state, and covers up to 8 days, so a run that fails loses nothing.
+`--since` is the start of the last run that finished. The collector goes back 2 more hours, keeps no state, and covers up to 8 days, so a run that fails loses nothing. A run takes about 10 seconds.
 
 `--check` prints earlier extortion claims and press reports for a victim, or the full facts on a CVE.
 
@@ -31,6 +31,14 @@ python3 -I collect.py --check example.com CVE-2026-12345
 - PoC repositories are untested and can be fake or malicious.
 - An extortion claim is only a claim until the victim or an authority confirms it.
 - The last section lists the health of every source.
+
+## Tests
+
+```
+python3 -m unittest
+```
+
+They run offline and cover the CVE rules, the time window and the reading of git history.
 
 ## Data terms
 
