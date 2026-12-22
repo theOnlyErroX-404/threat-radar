@@ -14,6 +14,7 @@ import unittest
 import unittest.mock
 import urllib.parse
 
+import collect
 import deltati_list
 
 TOKEN = "dti_taxii_" + "not-a-real-token-" * 3
@@ -189,6 +190,45 @@ class Job(unittest.TestCase):
         code, printed = self.run_job("")
         self.assertEqual((code, os.path.exists(self.path), self.server.calls), (0, False, []))
         self.assertIn("not set yet", printed)
+
+
+class Collector(unittest.TestCase):
+    """The collector reads the list that the job writes."""
+
+    def read(self, page, until=NOW):
+        radar = collect.Radar(NOW - dt.timedelta(hours=12), until, None)
+        with unittest.mock.patch.object(collect, "fetch_json", return_value=page):
+            return radar.deltati(), radar.health[0]
+
+    def page(self):
+        rows = deltati_list.public_rows([entry("CVE-2026-1000", ago(hours=5), ago(hours=4)),
+                                         entry("CVE-2026-2000", ago(hours=5), ago(hours=4))],
+                                        NOW - deltati_list.WINDOW, NOW)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "deltati.json")
+            deltati_list.write_list(path, rows, NOW)
+            with open(path) as f:
+                return json.load(f)
+
+    def test_health(self):
+        self.assertTrue(self.read(self.page())[1].startswith("OK   DeltaTI list: 2 CVEs"))
+        self.assertTrue(self.read(self.page(), NOW + dt.timedelta(hours=31))[1].startswith("OLD  DeltaTI"))
+        self.assertEqual(self.read({"updated": None, "cves": []}), ([], "WARN DeltaTI list: not filled yet"))
+
+    def test_report(self):
+        cve = {"id": "CVE-2026-1000", "score": 9.8, "points": 9.8, "product": "p", "title": "t", "why": [],
+               "cna": "c", "published": "", "links": [], "exploited": False}
+        found = {repo: [] for repo, *_ in collect.SIGNALS + collect.READING}
+        found |= {"cves": [cve], "kev": [], "exploit_db": [], "ghsa": [], "incidents": [],
+                  "malicious": ({}, []), "deltati": self.read(self.page())[0]}
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out), \
+                unittest.mock.patch.dict(os.environ, {"RADAR_OUT": folder}):
+            collect.report(found, 40, NOW - dt.timedelta(hours=12), NOW)
+        since = f"in DeltaTI since {minute(hours=4)}"
+        self.assertRegex(out.getvalue(), rf"- CVE-2026-1000 \| 9\.8 .*\| {since}")
+        self.assertIn(f"the list above lacks: 1\n- CVE-2026-2000 | published {minute(hours=5)} | {since}", out.getvalue())
+        self.assertEqual(cve["points"], 9.8)  # DeltaTI is not a second origin, so it adds no weight
 
 
 if __name__ == "__main__":
